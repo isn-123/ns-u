@@ -68,6 +68,7 @@ async function reportStatus(payload, force = true) {
   console.log(
     `[status] ${payload.stage || ''}${pctText} - ${payload.progressDetail || ''}`.trim()
   );
+  if (!JOB_ID || !RUNNER_SECRET) return;
   const res = await fetch(`${SITE_ORIGIN}/api/cloud-export/${encodeURIComponent(JOB_ID)}/status`, {
     method: 'POST',
     headers: runnerHeaders({ 'content-type': 'application/json' }),
@@ -517,9 +518,13 @@ async function readRequestBody(req) {
   return Buffer.concat(chunks);
 }
 
-function sanitizeRemoteHtmlShell(rawHtml) {
+export function sanitizeRemoteHtmlShell(rawHtml) {
   return String(rawHtml || '')
-    .replace(/<script\b[^>]*?(?:challenge-platform|cloudflareinsights|__CF\$cv\$params)[\s\S]*?<\/script>/gi, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, (block) =>
+      /(?:challenge-platform|cloudflareinsights|__CF\$cv\$params|cdn-cgi\/challenge-platform)/i.test(block)
+        ? ''
+        : block
+    )
     .replace(/<link\b[^>]*?\brel=["']?manifest["']?[^>]*?>/gi, '');
 }
 
@@ -1343,7 +1348,7 @@ async function appendGithubOutput(kv) {
   await fsp.appendFile(outFile, `${lines.join('\n')}\n`, 'utf8').catch(() => {});
 }
 
-async function buildAudiobookVolumeArtifact({ manifest, preparedClips, combinedAudioPath, totalDurationSec, workDir }) {
+export async function buildAudiobookVolumeArtifact({ manifest, preparedClips, combinedAudioPath, totalDurationSec, workDir }) {
   const options = manifest.options || {};
   const rawFmt = String(options.format || 'opus').toLowerCase();
   const fmt = ['opus', 'ogg', 'm4b', 'mp3', 'm4a'].includes(rawFmt) ? rawFmt : 'opus';

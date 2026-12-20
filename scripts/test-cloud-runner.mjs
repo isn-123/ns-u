@@ -12,6 +12,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   assertMediaBinariesAvailable,
+  buildAudiobookVolumeArtifact,
   cleanSecretValue,
   deliverExportToTelegram,
   getYoutubeAccessToken,
@@ -99,10 +100,22 @@ async function main() {
 
   // 3. Site /api/health
   await runCheck('3. Live Site Health (/api/health)', async () => {
-    const res = await fetch(`${SITE_ORIGIN}/api/health`);
-    const body = await res.json().catch(() => ({}));
+    const res = await fetch(`${SITE_ORIGIN}/api/health`, {
+      headers: {
+        'user-agent': 'NovelsStream-SelfTest/1.0',
+        accept: 'application/json'
+      }
+    });
+    const raw = await res.text().catch(() => '');
+    let body = {};
+    try {
+      body = raw ? JSON.parse(raw) : {};
+    } catch {
+      body = {};
+    }
     if (!res.ok || !body?.ok) {
-      throw new Error(`HTTP ${res.status}: ${JSON.stringify(body)}`);
+      const preview = raw ? raw.slice(0, 160).replace(/\s+/g, ' ') : '{}';
+      throw new Error(`HTTP ${res.status}: ${preview}`);
     }
     return { status: 'PASS', detail: `HTTP 200 (novels=${body.novels ?? '?'})` };
   });
@@ -138,8 +151,12 @@ async function main() {
     if (!html.includes('/assets/index-')) {
       throw new Error('Fetched HTML shell does not reference /assets/index-*.js');
     }
-    if (html.includes('challenge-platform') || html.includes('ns-edge-ads')) {
-      throw new Error('HTML shell still contains Cloudflare challenge or ad script');
+    const forbiddenRe = /(challenge-platform|cloudflareinsights|__CF\$cv\$params|ns-edge-ads)/i;
+    const badMatch = html.match(forbiddenRe);
+    if (badMatch) {
+      const idx = badMatch.index || 0;
+      const snippet = html.slice(Math.max(0, idx - 30), idx + 80).replace(/\s+/g, ' ');
+      throw new Error(`HTML shell still contains "${badMatch[1]}": ${snippet}`);
     }
     return { status: 'PASS', detail: `Fetched clean shell (${html.length} bytes)` };
   });
@@ -235,6 +252,76 @@ async function main() {
     };
   });
 
+  // 6b. Combined Ogg Opus Audio Volume + Timestamps Check
+  await runCheck('6b. Combined Opus Volume + Timestamps', async () => {
+    if (!fs.existsSync(testAudioPath)) {
+      await execFileAsync('ffmpeg', [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'anullsrc=r=48000:cl=stereo',
+        '-t',
+        '2',
+        '-c:a',
+        'libopus',
+        '-b:a',
+        '48k',
+        testAudioPath
+      ]);
+    }
+    const audioRes = await buildAudiobookVolumeArtifact({
+      manifest: {
+        job: { id: 'selftest', title: 'SelfTest Audio Volume', novelTitle: 'Self-Test Verification' },
+        options: { format: 'opus', author: 'NovelsStream', embedCover: false }
+      },
+      preparedClips: [
+        {
+          chapterLabel: 'Chapter 1',
+          chapterTitle: 'Opening',
+          outputStartSec: 0,
+          outputDurationSec: 1,
+          bundle: { author: 'NovelsStream' }
+        },
+        {
+          chapterLabel: 'Chapter 2',
+          chapterTitle: 'Continuation',
+          outputStartSec: 1,
+          outputDurationSec: 1,
+          bundle: { author: 'NovelsStream' }
+        }
+      ],
+      combinedAudioPath: testAudioPath,
+      totalDurationSec: 2,
+      workDir: TEST_WORK_DIR
+    });
+    if (!fs.existsSync(audioRes.outAudioPath) || audioRes.sizeBytes <= 0) {
+      throw new Error('Packaged .opus volume missing or empty');
+    }
+    const tsBody = await fsp.readFile(audioRes.outTimestampsPath, 'utf8');
+    if (!tsBody.includes('0:00 Chapter 1') || !tsBody.includes('0:01 Chapter 2')) {
+      throw new Error(`Invalid timestamps file: ${tsBody.slice(0, 120)}`);
+    }
+    const { stdout: audioProbe } = await execFileAsync('ffprobe', [
+      '-v',
+      'error',
+      '-show_format',
+      '-show_streams',
+      '-of',
+      'json',
+      audioRes.outAudioPath
+    ]);
+    const audioParsed = JSON.parse(audioProbe);
+    const hasOpus = (audioParsed.streams || []).some((s) => s.codec_name === 'opus');
+    if (!hasOpus) {
+      throw new Error(`Expected opus stream in ${audioRes.outAudioPath}: ${audioProbe}`);
+    }
+    return {
+      status: 'PASS',
+      detail: `Packaged .opus (${(audioRes.sizeBytes / 1024).toFixed(1)} KB) + _Timestamps.txt (2 chapters)`
+    };
+  });
+
   // 7. YouTube OAuth Token Refresh Check
   await runCheck('7. YouTube OAuth Token Refresh', async () => {
     const clientId = cleanSecretValue(process.env.YOUTUBE_CLIENT_ID);
@@ -246,9 +333,19 @@ async function main() {
         detail: 'Not all YOUTUBE_* secrets set in GitHub (may still be supplied by Admin D1 at runtime)'
       };
     }
-    const token = await getYoutubeAccessToken({ clientId, clientSecret, refreshToken });
-    if (!token) throw new Error('Empty YouTube access_token returned');
-    return { status: 'PASS', detail: 'OAuth refresh_token exchanged successfully for access_token' };
+    try {
+      const token = await getYoutubeAccessToken({ clientId, clientSecret, refreshToken });
+      if (!token) throw new Error('Empty YouTube access_token returned');
+      return { status: 'PASS', detail: 'OAuth refresh_token exchanged successfully for access_token' };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/invalid_grant/i.test(msg)) {
+        throw new Error(
+          `${msg} — Fix: Google OAuth refresh_token expired (apps in Testing expire every 7 days) or revoked. Re-authorize YOUTUBE_REFRESH_TOKEN & update the GitHub secret.`
+        );
+      }
+      throw err;
+    }
   });
 
   // 8. Telegram Bot API + MTProto Check (and optional sample clip delivery)
@@ -266,17 +363,11 @@ async function main() {
     if (!meRes.ok || !meJson.ok) {
       throw new Error(`Bot getMe failed: ${JSON.stringify(meJson)}`);
     }
-    const chatRes = await fetch(
-      `https://api.telegram.org/bot${creds.botToken}/getChat?chat_id=${encodeURIComponent(creds.chatId)}`
-    );
-    const chatJson = await chatRes.json().catch(() => ({}));
-    if (!chatRes.ok || !chatJson.ok) {
-      throw new Error(`Bot getChat(${creds.chatId}) failed: ${chatJson.description || chatRes.status}`);
-    }
+    const botUser = meJson.result?.username || 'your_bot';
 
     if (!(creds.apiId > 0 && creds.apiHash)) {
       throw new Error(
-        `Bot @${meJson.result?.username} connected to chat, but TELEGRAM_API_ID / TELEGRAM_API_HASH are missing or invalid for 1.95 GB MTProto uploads`
+        `Bot @${botUser} verified, but TELEGRAM_API_ID / TELEGRAM_API_HASH are missing or invalid for 1.95 GB MTProto uploads`
       );
     }
 
@@ -286,8 +377,19 @@ async function main() {
     const client = new TelegramClient(new sessions.StringSession(''), creds.apiId, creds.apiHash, {
       connectionRetries: 3
     });
+    let chatRes;
+    let chatJson = {};
     try {
       await client.start({ botAuthToken: creds.botToken });
+      chatRes = await fetch(
+        `https://api.telegram.org/bot${creds.botToken}/getChat?chat_id=${encodeURIComponent(creds.chatId)}`
+      );
+      chatJson = await chatRes.json().catch(() => ({}));
+      if (!chatRes.ok || !chatJson.ok) {
+        throw new Error(
+          `Bot @${botUser} + MTProto API login OK, but getChat failed (${chatJson.description || chatRes.status}). Fix: DM /start to @${botUser} first, or for a channel/supergroup add @${botUser} as Admin and ensure TELEGRAM_CHAT_ID starts with -100.`
+        );
+      }
       const peerTarget = /^-?\d+$/.test(creds.chatId) ? BigInt(creds.chatId) : creds.chatId;
       await client.getInputEntity(peerTarget);
     } finally {
