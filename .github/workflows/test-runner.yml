@@ -1,0 +1,61 @@
+name: Self-Test Cloud Runner, FFmpeg, Chromium, YouTube & Telegram
+
+on:
+  workflow_dispatch:
+    inputs:
+      site_origin:
+        description: NovelsStream Site Origin (e.g. https://novelstream.site)
+        required: true
+        default: 'https://novelstream.site'
+        type: string
+      send_telegram_test:
+        description: Send a 2-second test audio clip + timestamps to Telegram
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  self-test:
+    name: Self-Test All Secrets, CloudRender & Telegram
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout runner repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install FFmpeg & FFprobe
+        run: |
+          set -o pipefail
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -n 2
+          ffprobe -version | head -n 2
+
+      - name: Install Playwright Chromium & Telegram MTProto SDK
+        run: |
+          npm install --no-save playwright-core telegram@2.26.22
+          if [ ! -x /usr/bin/google-chrome ] && [ ! -x /usr/bin/chromium ] && [ ! -x /usr/bin/chromium-browser ]; then
+            npx playwright-core install --with-deps chromium
+          fi
+
+      - name: Run full end-to-end self-diagnostics
+        env:
+          SITE_ORIGIN: ${{ inputs.site_origin || 'https://novelstream.site' }}
+          SEND_TELEGRAM_TEST: ${{ inputs.send_telegram_test }}
+          NS_EXPORT_RUNNER_SECRET: ${{ secrets.NS_EXPORT_RUNNER_SECRET }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: node scripts/test-cloud-runner.mjs

@@ -1,0 +1,14 @@
+{
+  "name": "ns-cloud-runner",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "export": "node scripts/cloud-export.mjs",
+    "test": "node scripts/test-cloud-runner.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.50.0",
+    "telegram": "^2.26.22"
+  }
+}
